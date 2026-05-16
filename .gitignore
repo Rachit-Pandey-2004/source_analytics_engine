@@ -1,0 +1,5 @@
+.cache
+.env
+./git_eye.db
+blob_store/*
+.venv
