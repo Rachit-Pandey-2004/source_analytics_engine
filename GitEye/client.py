@@ -28,8 +28,10 @@ _http = PoolManager()
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
 def _auth_headers() -> dict:
-    headers = {"Accept": "application/vnd.github+json",
-               "X-GitHub-Api-Version": "2022-11-28"}
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2026-03-10",
+    }
     if GITHUB_TOKEN:
         headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
     return headers
@@ -80,44 +82,112 @@ def _is_valid_file(path: str, size: int) -> bool:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def get_default_branch(owner: str, repo: str) -> str:
-    """Fetch the default branch for a repository."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}"
+def _list_branches(owner: str, repo: str) -> list[dict]:
+    """
+    Return the full branch list for a repo.
+    GET /repos/{owner}/{repo}/branches
+    Each item: {name, commit: {sha, url}, protected}
+    """
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/branches"
     data = _request(url)
-    if data and "default_branch" in data:
-        return data["default_branch"]
-    return "main" # fallback
+    return data if isinstance(data, list) else []
+
+
+def _resolve_branch_sha(owner: str, repo: str, branch: Optional[str]) -> tuple[str, str]:
+    """
+    Resolve a branch name (or None) to (branch_name, tree_sha).
+
+    Strategy:
+      1. Fetch /repos/{owner}/{repo}/branches
+      2. If `branch` is given and found → use its commit.sha
+      3. Else prefer 'main', then 'master', then first branch in list
+
+    Returns (resolved_branch_name, commit_sha)
+    """
+    branches = _list_branches(owner, repo)
+    if not branches:
+        # Fallback when API fails — use branch name as-is (old behaviour)
+        name = branch or "main"
+        log.warning("Branch list unavailable — using %r as tree SHA fallback", name)
+        return name, name
+
+    branch_map: dict[str, str] = {b["name"]: b["commit"]["sha"] for b in branches}
+
+    # 1. Exact match on caller-supplied branch
+    if branch and branch in branch_map:
+        return branch, branch_map[branch]
+
+    # 2. If caller supplied something not found, warn and fall through
+    if branch:
+        log.warning("Branch %r not found in repo — falling back to main/master", branch)
+
+    # 3. Prefer main, then master, then first available
+    for preferred in ("main", "master"):
+        if preferred in branch_map:
+            return preferred, branch_map[preferred]
+
+    first = branches[0]
+    log.info("Using first available branch: %r", first["name"])
+    return first["name"], first["commit"]["sha"]
+
+
+def get_default_branch(owner: str, repo: str) -> str:
+    """
+    Return the default branch name (main / master / whatever exists).
+    Uses /branches endpoint — no longer relies on the repo metadata endpoint.
+    """
+    name, _ = _resolve_branch_sha(owner, repo, branch=None)
+    return name
 
 
 def get_repo_tree(owner: str, repo: str, branch: str = "main") -> Optional[dict]:
-    """Fetch the full recursive git tree from GitHub."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
+    """
+    Fetch the full recursive git tree.
+    Resolves branch name → commit SHA first, then calls
+        GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1
+    """
+    resolved_branch, tree_sha = _resolve_branch_sha(owner, repo, branch)
+    log.debug("Tree fetch: branch=%r  sha=%s", resolved_branch, tree_sha)
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1"
     return _request(url)
 
 
 def ingest_repo(owner: str, repo: str, branch: str = "main") -> dict:
     """
     Walk the repository tree and persist file metadata to SQLite.
-    Returns {'total': int, 'ingested': int, 'skipped': int}.
-    """
-    log.info("Ingesting %s/%s @ %s", owner, repo, branch)
-    tree_data = get_repo_tree(owner, repo, branch)
-    if tree_data is None:
-        raise RuntimeError(f"Could not fetch tree for {owner}/{repo}@{branch}")
 
-    repo_key = f"{owner}/{repo}"
-    cache_key = f"{owner}/{repo}@{branch}"
+    Resolves branch name → commit SHA via /branches, then fetches the tree
+    with the correct SHA.  Metadata is stored under the resolved branch name.
+
+    Returns {'total': int, 'ingested': int, 'skipped': int, 'branch': str}.
+    """
+    # Step 1: resolve branch name → commit SHA
+    resolved_branch, tree_sha = _resolve_branch_sha(owner, repo, branch)
+    log.info("Ingesting %s/%s @ %s (sha=%s)", owner, repo, resolved_branch, tree_sha[:8])
+
+    # Step 2: fetch the tree using the SHA
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1"
+    tree_data = _request(url)
+    if tree_data is None:
+        raise RuntimeError(
+            f"Could not fetch tree for {owner}/{repo}@{resolved_branch} (sha={tree_sha})"
+        )
+
+    repo_key  = f"{owner}/{repo}"
+    cache_key = f"{owner}/{repo}@{resolved_branch}"
     total = ingested = skipped = 0
 
-    # Populate tree cache with ALL blobs so fetch_raw_file can find
-    # manifest files (requirements.txt etc.) without a second API call.
+    # Step 3: populate tree cache with ALL blobs (manifests included)
     _tree_cache[cache_key] = {
         item["path"]: item["sha"]
         for item in tree_data.get("tree", [])
         if item.get("type") == "blob"
     }
-    log.debug("Tree cache populated from ingest: %d entries", len(_tree_cache[cache_key]))
+    # Also cache under the raw caller-supplied name (may differ from resolved)
+    _tree_cache[f"{owner}/{repo}@{branch}"] = _tree_cache[cache_key]
+    log.debug("Tree cache populated: %d entries", len(_tree_cache[cache_key]))
 
+    # Step 4: store code file metadata in SQLite
     for item in tree_data.get("tree", []):
         if item.get("type") != "blob":
             continue
@@ -130,7 +200,7 @@ def ingest_repo(owner: str, repo: str, branch: str = "main") -> dict:
             skipped += 1
             continue
 
-        insert_file(repo_key, branch, path, sha, size)
+        insert_file(repo_key, resolved_branch, path, sha, size)
         ingested += 1
         log.debug("Stored: %s", path)
 
@@ -138,7 +208,7 @@ def ingest_repo(owner: str, repo: str, branch: str = "main") -> dict:
         "Ingestion done — %d ingested, %d skipped of %d blobs",
         ingested, skipped, total,
     )
-    return {"total": total, "ingested": ingested, "skipped": skipped}
+    return {"total": total, "ingested": ingested, "skipped": skipped, "branch": resolved_branch}
 
 
 def fetch_file_content(
@@ -176,28 +246,33 @@ _tree_cache: dict[str, dict[str, str]] = {}  # "{owner}/{repo}@{branch}" → {pa
 
 def _get_repo_tree(owner: str, repo: str, branch: str) -> dict[str, str]:
     """
-    Fetch the full recursive git tree for a repo/branch and return a
-    {path: sha} mapping.  Results are cached for the lifetime of the process.
-    Uses the same URL pattern as ingest_repo:
-        GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1
+    Fetch the full recursive git tree for a repo/branch, return {path: sha}.
+    Results are cached for the lifetime of the process.
+
+    Correctly resolves branch name → commit SHA before calling the tree API:
+        GET /repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1
     """
     cache_key = f"{owner}/{repo}@{branch}"
     if cache_key in _tree_cache:
         return _tree_cache[cache_key]
 
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
+    resolved_branch, tree_sha = _resolve_branch_sha(owner, repo, branch)
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1"
     data = _request(url, silent_404=True)
     if not data:
         _tree_cache[cache_key] = {}
         return {}
 
-    path_sha: dict[str, str] = {}
-    for item in data.get("tree", []):
-        if item.get("type") == "blob":
-            path_sha[item["path"]] = item["sha"]
+    path_sha: dict[str, str] = {
+        item["path"]: item["sha"]
+        for item in data.get("tree", [])
+        if item.get("type") == "blob"
+    }
 
+    # Cache under both the raw branch name and the resolved branch name
     _tree_cache[cache_key] = path_sha
-    log.debug("Tree cached for %s: %d entries", cache_key, len(path_sha))
+    _tree_cache[f"{owner}/{repo}@{resolved_branch}"] = path_sha
+    log.debug("Tree cached for %s (%s): %d entries", cache_key, tree_sha[:8], len(path_sha))
     return path_sha
 
 

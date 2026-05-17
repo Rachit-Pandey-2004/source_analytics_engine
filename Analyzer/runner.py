@@ -49,11 +49,7 @@ class AnalyzerRunner:
                  eager: bool = False, features: list[str] = None):
         self.owner  = owner
         self.repo   = repo
-        if not branch:
-            from GitEye.client import get_default_branch
-            self.branch = get_default_branch(owner, repo)
-        else:
-            self.branch = branch
+        self.branch = branch  # may be None — resolved lazily during run()
         self.eager  = eager
         self.features = features if features else ["code", "complexity"]
         self._repo_key = f"{owner}/{repo}"
@@ -65,10 +61,17 @@ class AnalyzerRunner:
     def run(self) -> dict:
         init_metrics_db()
 
-        # Ensure the repo has been ingested (at least the tree metadata)
-        if not repo_is_ingested(self._repo_key, self.branch):
+        # Ensure the repo has been ingested (at least the tree metadata).
+        # ingest_repo resolves branch → SHA and returns the canonical name.
+        if not repo_is_ingested(self._repo_key, self.branch or ""):
             log.info("Repo not ingested yet — running ingest first…")
-            ingest_repo(self.owner, self.repo, self.branch)
+            summary = ingest_repo(self.owner, self.repo, self.branch)
+            self.branch = summary["branch"]  # update to resolved branch name
+        else:
+            # Already ingested: resolve branch name if not yet set
+            if not self.branch:
+                from GitEye.client import get_default_branch
+                self.branch = get_default_branch(self.owner, self.repo)
 
         rows   = list_files(self._repo_key, self.branch)
         log.info("Found %d stored files in metadata", len(rows))
