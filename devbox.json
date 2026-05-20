@@ -15,7 +15,8 @@
     "scripts": {
       "test": [
         "echo \"Error: no test specified\" && exit 1"
-      ]
+      ],
+      "service": "python -m uvicorn api.app:app --port 8000",
     }
   }
 }
